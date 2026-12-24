@@ -282,18 +282,19 @@ export class LogReader {
     let size
     try { size = statSync(this.path).size } catch { return this.progress }
     if (size < this.offset) this.reset()
-    if (size > this.offset) {
+    if (size <= this.offset) return this.progress
+    const buf = Buffer.alloc(size - this.offset)
+    let got = 0
+    // A read that fails (too many open files, say) must not throw: a timer reads logs too. The next read tries again.
+    try {
       const fd = openSync(this.path, "r")
-      try {
-        const buf = Buffer.alloc(size - this.offset)
-        const got = readSync(fd, buf, 0, buf.length, this.offset)
-        this.offset += got
-        const lines = (this.carry + this.decoder.write(buf.subarray(0, got))).split("\n")
-        this.carry = lines.pop() // a line still being written
-        for (const line of lines) {
-          if (line.trim()) try { this.progress.feed(line, seenAt) } catch { /* an event of an unknown shape; the rest still count */ }
-        }
-      } finally { closeSync(fd) }
+      try { got = readSync(fd, buf, 0, buf.length, this.offset) } finally { closeSync(fd) }
+    } catch { return this.progress }
+    this.offset += got
+    const lines = (this.carry + this.decoder.write(buf.subarray(0, got))).split("\n")
+    this.carry = lines.pop() // a line still being written
+    for (const line of lines) {
+      if (line.trim()) try { this.progress.feed(line, seenAt) } catch { /* an event of an unknown shape; the rest still count */ }
     }
     return this.progress
   }

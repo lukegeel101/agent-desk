@@ -119,6 +119,7 @@ describe("live sentences and tool times", () => {
     writeFileSync(file, line.subarray(0, cutAt)); reader.read()
     appendFileSync(file, line.subarray(cutAt))
     assert.deepEqual(reader.read().out().updates, ["café ✓"])
+    assert.equal(new LogReader(dir).read().out().stepCount, 0) // unreadable (a folder): no throw, tried again next time
     rmSync(dir, { recursive: true, force: true })
   })
   it("recognises only a whole status or routine question", () => {
@@ -284,6 +285,10 @@ describe("desk end to end with a fake claude", () => {
     assert.doesNotMatch(JSON.stringify(full.snapshot), /hunter2|secret file text|List files|notes\.md/)
     assert.equal(existsSync(full.cwd), false)
     assert.match((await ask("oldcli")).message, /claude update/)
+    const progress = desk.progress
+    desk.progress = () => { throw new Error("disk trouble") }
+    assert.match((await ask("first try")).message, /disk trouble/) // and the next one still gets its turn
+    desk.progress = progress
     const slow = ask("slow one")
     await new Promise((r) => setTimeout(r, 100))
     assert.match((await ask("second")).message, /Another side question/)

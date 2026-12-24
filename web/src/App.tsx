@@ -46,7 +46,7 @@ export default function App() {
   useSystemDark()
   const now = useNow()
   const [current, setCurrent] = useState<string | null>(() => location.hash.slice(1) || null)
-  const { state, threads, error } = useDesk()
+  const { state, threads, error, poll } = useDesk()
   const { unread, markSeen } = useSeen()
   const [filter, setFilter] = useState<Filter>("all")
   const [listOpen, setListOpen] = usePanel("list")
@@ -107,18 +107,6 @@ export default function App() {
     if (done) showFlash(`Finished: ${done.text.slice(0, 60)}`)
   }, [state])
 
-  // A pick is only needed until the server reports the same value; dropping it lets a later change from elsewhere show.
-  useEffect(() => {
-    if (!state) return
-    setPicks((all) => {
-      const left = Object.entries(all).filter(([id, p]) => {
-        const has: Choice | undefined = id ? state.choices[id] : { model: state.chosenModel, effort: state.chosenEffort }
-        return !!has && ((p.model && p.model !== has.model) || (p.effort && p.effort !== has.effort))
-      })
-      return left.length === Object.keys(all).length ? all : Object.fromEntries(left)
-    })
-  }, [state])
-
   // The open conversation's finished replies count as read; the tab title shows how many are unread elsewhere.
   useEffect(() => { if (t) markSeen(t) }, [t, markSeen])
   const unreadTotal = threads.reduce((n, x) => n + (x.id === current ? 0 : unread(x)), 0)
@@ -167,14 +155,19 @@ export default function App() {
   const { model, effort } = { ...saved, ...picks[t?.id || ""] }
   const pick = async (key: keyof Choice, value: string) => {
     const id = t?.id || null
-    const forget = () => setPicks((all) => all[id || ""]?.[key] === value ? { ...all, [id || ""]: { ...all[id || ""], [key]: undefined } } : all)
     setPicks((all) => ({ ...all, [id || ""]: { ...all[id || ""], [key]: value } }))
     const res = await (key === "model" ? saveModel : saveEffort)(value, id)
-    if (!res?.ok) forget()
+    if (res?.ok) await poll.current()
+    // Saved and polled, or refused: either way the server's value is the one to show, also when it changes elsewhere.
+    setPicks((all) => {
+      const { [key]: mine, ...rest } = all[id || ""] || {}
+      return mine === value ? { ...all, [id || ""]: rest } : all
+    })
   }
-  const send = async (again?: string) => {
+  // True once the message is queued (or its status question answered).
+  const send = async (again?: string): Promise<boolean> => {
     const body = (again ?? text).trim()
-    if (!body || sending) return
+    if (!body || sending) return false
     const sentFrom = current
     const clear = () => { if (again === undefined) { saveDraft(sentFrom, ""); if (keyState.current.current === sentFrom) setTextState("") } }
     setSending(true)
@@ -185,19 +178,21 @@ export default function App() {
         if (quick.ok && !quick.send) {
           setSides((all) => ({ ...all, [t.id]: { ...all[t.id], open: true, pending: false, error: "", asked: body, answer: quick.answer, asOf: quick.asOf, recorded: true, turn: Symbol() } }))
           clear()
-          return
+          return true
         }
       }
       const res = await sendMessage(body, model, effort, t ? t.id : null)
-      if (!res?.ok) return
+      if (!res?.ok) return false
       clear()
       setPicks((all) => ({ ...all, [t?.id || ""]: {} }))
-      if (res.thread) { setCurrent(res.thread); setPane("convo"); history.replaceState(null, "", `${location.pathname}#${res.thread}`) }
+      // Not if another conversation was opened meanwhile: its draft is in the box now.
+      if (res.thread && keyState.current.current === sentFrom) { setCurrent(res.thread); setPane("convo"); history.replaceState(null, "", `${location.pathname}#${res.thread}`) }
       showFlash("Sent. It starts within a second.")
+      return true
     } finally { setSending(false) }
   }
   const composer = (<>
-    {t && <SideQuestion thread={t.id} working={t.items.some((r) => r.status === "running")} sides={sides} setSides={setSides} onSend={(q) => void send(q)} />}
+    {t && <SideQuestion thread={t.id} working={t.items.some((r) => r.status === "running")} sides={sides} setSides={setSides} onSend={send} />}
     <Composer t={t} state={state} text={text} setText={setText} model={model} setModel={(v) => void pick("model", v)} effort={effort} setEffort={(v) => void pick("effort", v)}
       flash={flash} now={now} boxRef={box} onSend={() => void send()} sending={sending} onArchived={() => select(null)} />
   </>)

@@ -11,7 +11,7 @@ export interface Side { open?: boolean; draft?: string; pending?: boolean; asked
 export type Sides = Record<string, Side>
 
 export function SideQuestion({ thread, working, sides, setSides, onSend }: {
-  thread: string; working: boolean; sides: Sides; setSides: Dispatch<SetStateAction<Sides>>; onSend: (text: string) => void
+  thread: string; working: boolean; sides: Sides; setSides: Dispatch<SetStateAction<Sides>>; onSend: (text: string) => Promise<boolean>
 }) {
   const q = sides[thread] || {}
   const update = (patch: Side) => setSides((all) => ({ ...all, [thread]: { ...all[thread], ...patch } }))
@@ -41,7 +41,7 @@ export function SideQuestion({ thread, working, sides, setSides, onSend }: {
               <p className="my-1 whitespace-pre-wrap [overflow-wrap:anywhere]">{q.answer}</p>
               <p className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
                 <span>{q.recorded ? "From the run's own record, no model asked" : "Answered by Haiku from this conversation"} · as of {local(q.asOf)}</span>
-                {q.recorded && <button type="button" className="font-medium underline" onClick={() => { update({ open: false, answer: "" }); onSend(q.asked || "") }}>Send to the agent instead</button>}
+                {q.recorded && <button type="button" className="font-medium underline" onClick={async () => { if (await onSend(q.asked || "")) update({ open: false, answer: "" }) }}>Send to the agent instead</button>}
               </p>
             </div>
           )}

@@ -191,6 +191,7 @@ function shareThreads(prev: Thread[], next: Thread[]): Thread[] {
 export function useDesk() {
   const [state, setState] = useState<State | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const poll = useRef<() => Promise<void>>(async () => {})
   useEffect(() => {
     let stop = false
     let timer: ReturnType<typeof setTimeout>
@@ -216,6 +217,7 @@ export function useDesk() {
       if (!stop) timer = setTimeout(tick, document.hidden || !busy ? 10000 : 1000)
     }
     const now = () => { if (!stop) void tick() }
+    poll.current = tick
     void tick()
     window.addEventListener("desk-refresh", now)
     document.addEventListener("visibilitychange", now)
@@ -227,7 +229,7 @@ export function useDesk() {
     last.current = next
     return next
   }, [state])
-  return { state, threads, error }
+  return { state, threads, error, poll }
 }
 
 const BATCH = 40 // the most messages the server sends in one call

@@ -77,9 +77,9 @@ export class SideQuestions {
     }
     if (this.busy) return failed("Another side question is being answered. Try again in a moment.")
     this.busy = true
-    const context = snapshotOf(desk, thread)
     let cwd
     try {
+      const context = snapshotOf(desk, thread)
       cwd = mkdtempSync(join(tmpdir(), "agent-desk-side-"))
       const answer = await this.run(JSON.stringify({ snapshot: context, question: text }), cwd)
       return answer.ok ? { ...answer, asOf: context.asOf } : answer
