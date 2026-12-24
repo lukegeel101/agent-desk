@@ -15,7 +15,7 @@ import Collapsible1 from "./ui/collapsible-1"
 import { TimeBar } from "./ui/labeled-progress-indicator"
 
 export function MessageItem({ t, r, d, now, timeoutSeconds, slots, index, latest, onExpand }: {
-  t: Thread; r: Request; d?: Detail; now: number; timeoutSeconds: number; slots: number; index: number; latest: boolean; onExpand: () => void
+  t: Thread; r: Request; d?: Detail; now: number; timeoutSeconds: number; slots: number; index: number; latest: boolean; onExpand: (open: boolean) => void
 }) {
   return (
     <article data-msg={index} className="relative scroll-mt-4">
@@ -65,7 +65,7 @@ function StopButton({ r }: { r: Request }) {
 }
 
 function Reply({ t, r, d, now, timeoutSeconds, slots, latest, onExpand }: {
-  t: Thread; r: Request; d?: Detail; now: number; timeoutSeconds: number; slots: number; latest: boolean; onExpand: () => void
+  t: Thread; r: Request; d?: Detail; now: number; timeoutSeconds: number; slots: number; latest: boolean; onExpand: (open: boolean) => void
 }) {
   const result = d?.result || r.result || ""
   // The list row carries only the first 600 characters; until the full reply arrives, say so.
@@ -135,7 +135,7 @@ function Reply({ t, r, d, now, timeoutSeconds, slots, latest, onExpand }: {
 const RECENT_UPDATES = 4
 
 // A running reply: the agent's own sentences as it works, then what it is doing right now and how long that has taken.
-function Live({ r, d, now, timeoutSeconds, onExpand }: { r: Request; d?: Detail; now: number; timeoutSeconds: number; onExpand: () => void }) {
+function Live({ r, d, now, timeoutSeconds, onExpand }: { r: Request; d?: Detail; now: number; timeoutSeconds: number; onExpand: (open: boolean) => void }) {
   const [all, setAll] = useState(false)
   const full = useFullDetail(r.id, all, true)
   const startMs = r.startedAt ? Date.parse(r.startedAt) : now
@@ -152,7 +152,7 @@ function Live({ r, d, now, timeoutSeconds, onExpand }: { r: Request; d?: Detail;
   return (
     <div className="flex flex-col gap-3">
       {(all || first > 0) && (
-        <button type="button" aria-expanded={all} onClick={() => { if (!all) onExpand(); setAll(!all) }} className="w-fit text-xs font-medium text-muted-foreground hover:text-foreground">
+        <button type="button" aria-expanded={all} onClick={() => { onExpand(!all); setAll(!all) }} className="w-fit text-xs font-medium text-muted-foreground hover:text-foreground">
           {all ? "Show only the latest updates" : `Show ${first} earlier update${first === 1 ? "" : "s"}`}
         </button>
       )}

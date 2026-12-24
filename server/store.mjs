@@ -45,7 +45,7 @@ export class Store {
       if (i > 0) {
         const at = lower[i].indexOf(words[0])
         const from = Math.max(0, at - 50)
-        excerpt = `${from ? "…" : ""}${texts[i].slice(from, at + 90).replace(/\s+/g, " ").trim()}${at + 90 < texts[i].length ? "…" : ""}`
+        excerpt = `${from ? "…" : ""}${texts[i].slice(from, at + 90).replace(/[*`#]+/g, "").replace(/\s+/g, " ").trim()}${at + 90 < texts[i].length ? "…" : ""}`
       }
       found.push({ thread, excerpt })
       if (found.length >= limit) break

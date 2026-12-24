@@ -35,6 +35,9 @@ export function Conversation({ t, state, now, composer, onBack, effortControl }:
     if (el && stick.current) el.scrollTop = el.scrollHeight
   })
 
+  // Opening a running reply's earlier updates holds the view still to read them; closing them follows the newest again.
+  const onExpand = (open: boolean) => { stick.current = !open }
+
   // Shift+Left/Right (sent by App) step to the previous or next message.
   useEffect(() => {
     const onStep = (e: Event) => {
@@ -95,7 +98,7 @@ export function Conversation({ t, state, now, composer, onBack, effortControl }:
             )}
             {shown.map((r, i) => (
               <MessageItem key={r.id} t={t} r={r} d={details[r.id]} now={now} timeoutSeconds={state.timeoutSeconds}
-                slots={state.maxParallel} index={start + i} latest={start + i === t.items.length - 1} onExpand={() => { stick.current = false }} />
+                slots={state.maxParallel} index={start + i} latest={start + i === t.items.length - 1} onExpand={onExpand} />
             ))}
           </div>
         </div>
