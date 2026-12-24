@@ -62,9 +62,16 @@ export function loadConfig(env = process.env) {
   return config
 }
 
+// What the Effort picker offers. "default" passes DESK_EFFORT when it is set and nothing otherwise; "auto" answers a
+// status or clock question or a short summary at low and everything else like "default"; the rest are the levels that
+// both `claude --effort` and Codex's model_reasoning_effort take.
+export const EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"]
+export const EFFORTS = ["default", "auto", ...EFFORT_LEVELS]
+
 // Every model the page offers: alias -> { label, provider, window? }. Claude models run through `claude -p`, OpenAI
 // models through `codex exec`, each on that CLI's own sign-in.
 export const CLAUDE_MODELS = {
+  fable: { label: "Fable", provider: "claude" },
   opus: { label: "Opus", provider: "claude" },
   sonnet: { label: "Sonnet", provider: "claude" },
   haiku: { label: "Haiku", provider: "claude" },

@@ -15,6 +15,7 @@ out({ type: "thread.started", thread_id: session })
 out({ type: "turn.started" })
 out({ type: "item.completed", item: { id: "item_0", type: "error", message: "A notice that is not a failure." } })
 out({ type: "item.started", item: { id: "item_1", type: "command_execution", command: "/bin/zsh -lc 'ls'", status: "in_progress" } })
+if (prompt.includes("codexwait")) await new Promise((r) => setTimeout(r, 2500))
 out({ type: "item.completed", item: { id: "item_1", type: "command_execution", command: "/bin/zsh -lc 'ls'", exit_code: 0, status: "completed" } })
 if (prompt.includes("codexfail")) { out({ type: "turn.failed", error: { message: "The model refused." } }); process.exit(1) }
 out({ type: "item.completed", item: { id: "item_2", type: "agent_message", text: `Codex ${resume ? "resumed" : "new"} [${args.join(" ")}] saw: ${prompt}` } })

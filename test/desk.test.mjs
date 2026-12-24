@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { after, before, describe, it } from "node:test"
@@ -7,7 +7,8 @@ import { after, before, describe, it } from "node:test"
 import { loadConfig } from "../server/config.mjs"
 import { createDesk } from "../server/index.mjs"
 import { addPermissions, confirmKind } from "../server/permissions.mjs"
-import { linksFrom, modelLabel, needsFromReply, Progress, ruleFor } from "../server/progress.mjs"
+import { linksFrom, LogReader, modelLabel, needsFromReply, Progress, ruleFor } from "../server/progress.mjs"
+import { routineQuestion, statusQuestion } from "../server/questions.mjs"
 
 const FAKE = join(import.meta.dirname, "fake-claude.mjs")
 const FAKE_CODEX = join(import.meta.dirname, "fake-codex.mjs")
@@ -54,8 +55,77 @@ describe("progress", () => {
     ]) p.feed(JSON.stringify(e))
     const o = p.out()
     assert.equal(o.session, "abc")
-    assert.deepEqual(o.steps, [{ tool: "Bash", detail: "'ls -la'" }, { say: "All done" }])
+    assert.deepEqual(o.steps.map(({ tool, detail, say }) => say || [tool, detail]), [["Bash", "'ls -la'"], "All done"])
+    assert.equal(o.steps[0].startedAt, undefined) // nobody watched it, so its times are unknown, not made up
+    assert.deepEqual([o.updates, o.draft], [["All done"], ""])
     assert.deepEqual([o.result.text, o.result.isError, o.usage.tokens, o.usage.outputTokens], ["All done", false, 1000, 100])
+  })
+})
+
+describe("live sentences and tool times", () => {
+  const say = (id, type, text, extra) => JSON.stringify({ type: "assistant", message: { id, content: [type === "text" ? { type, text } : { type, thinking: text }] }, ...extra })
+  const event = (e, extra) => JSON.stringify({ type: "stream_event", event: e, ...extra })
+  const delta = (text) => event({ type: "content_block_delta", delta: { type: "text_delta", text } })
+  const start = (id) => event({ type: "message_start", message: { id } })
+
+  it("keeps the main agent's sentences, and never empty thinking or a helper agent's", () => {
+    const p = new Progress()
+    p.feed(say("a", "thinking", ""))
+    p.feed(say("a", "thinking", "First I read it."))
+    p.feed(say("a", "thinking", "First I read it."))
+    p.feed(say("h", "thinking", "helper talk", { parent_tool_use_id: "x" }))
+    p.feed(say("b", "text", "Now I fix it."))
+    p.feed(say("c", "thinking", 7))
+    const o = p.out()
+    assert.deepEqual([o.updates, o.updateCount], [["First I read it.", "Now I fix it."], 2])
+    assert.ok(o.steps.some((s) => s.say === "First I read it.")) // still readable once the run is over
+  })
+  it("never shows a sentence twice while it is also the draft", () => {
+    const p = new Progress()
+    p.feed(start("m")); p.feed(delta("One."))
+    p.feed(say("m", "text", "One."))
+    assert.deepEqual([p.out().updates, p.out().updateCount, p.out().draft], [[], 0, "One."])
+    p.feed(say("m", "thinking", "Two."))
+    assert.deepEqual([p.out().updates, p.out().draft], [["One.", "Two."], ""])
+    p.feed(delta("Three.")); p.feed(say("m", "text", "Three."))
+    assert.deepEqual([p.out().updates, p.out().draft], [["One.", "Two."], "Three."])
+    p.feed(start("n"))
+    assert.deepEqual(p.out().updates, ["One.", "Two.", "Three."])
+  })
+  it("keeps the newest 30 sentences with their count, and closes a code fence it cuts", () => {
+    const p = new Progress()
+    for (let i = 0; i < 40; i++) p.feed(say(`m${i}`, "text", `s${i}`))
+    assert.deepEqual([p.out().updates.length, p.out().updates[0], p.out().updateCount], [30, "s10", 40])
+    p.feed(say("z", "text", `\`\`\`\n${"x".repeat(13000)}`))
+    assert.match(p.out().updates.at(-1), /…\n```$/)
+  })
+  it("times the main agent's tool calls from the events, and lists the ones in progress", () => {
+    const p = new Progress()
+    const use = (id, extra) => JSON.stringify({ type: "assistant", timestamp: "2026-01-01T00:00:00Z", message: { content: [{ type: "tool_use", id, name: "Bash", input: { command: "npm test" } }] }, ...extra })
+    p.feed(use("a")); p.feed(use("b")); p.feed(use("c", { parent_tool_use_id: "a" }))
+    p.feed(JSON.stringify({ type: "user", timestamp: "2026-01-01T00:00:09Z", message: { content: [{ type: "tool_result", tool_use_id: "a" }] } }), "2027-01-01T00:00:00Z")
+    assert.deepEqual(p.out().activity, [{ tool: "Bash", detail: "npm test", startedAt: "2026-01-01T00:00:00Z", approx: undefined }])
+    assert.equal(p.out().steps[0].endedAt, "2026-01-01T00:00:09Z")
+    assert.equal(p.seenTimes(), null)
+    p.feed(JSON.stringify({ type: "result", result: "ok" }))
+    assert.deepEqual([p.out().activity, p.out().steps[1].open], [[], true])
+  })
+  it("reads a character split between two reads, and survives an event of an unknown shape", () => {
+    const dir = mkdtempSync(join(tmpdir(), "desk-log-"))
+    const file = join(dir, "x.jsonl")
+    const line = Buffer.from(`${JSON.stringify({ type: "assistant", message: { content: 5 } })}\n${say("a", "text", "café ✓")}\n`)
+    const cutAt = line.indexOf(Buffer.from("✓")) + 1
+    const reader = new LogReader(file)
+    writeFileSync(file, line.subarray(0, cutAt)); reader.read()
+    appendFileSync(file, line.subarray(cutAt))
+    assert.deepEqual(reader.read().out().updates, ["café ✓"])
+    rmSync(dir, { recursive: true, force: true })
+  })
+  it("recognises only a whole status or routine question", () => {
+    for (const t of ["Any update?", "status", "How's it going?", "what is it waiting on", "Please give me a status update.", "are you done yet?"]) assert.ok(statusQuestion(t), t)
+    for (const t of ["any update? also deploy it", "update the readme", "status of the Acme deal", "fix the status page", "is it safe to delete?", ""]) assert.ok(!statusQuestion(t), t)
+    assert.ok(routineQuestion("What time is it?") && routineQuestion("Summarize this: a short note about lunch"))
+    assert.ok(!routineQuestion("Summarize the repository"))
   })
 })
 
@@ -108,8 +178,9 @@ describe("desk end to end with a fake claude", () => {
     await until((s) => s.titles[sent.thread] === "Fake Title For Test")
 
     const d = await (await fetch(`${base}/api/request/${sent.id}`)).json()
-    assert.equal(d.steps[0].tool, "Bash")
-    assert.equal(d.steps[0].detail, "List files")
+    assert.deepEqual(d.steps.map((s) => s.say || s.detail), ["I'll look at the folder first.", "/x/notes.md", "List files"])
+    assert.equal(Math.round((Date.parse(d.steps[1].endedAt) - Date.parse(d.steps[1].startedAt)) / 1000), 3)
+    assert.equal(r.stepCount, 3)
 
     const follow = await (await post("/api/send", { text: "second", model: "haiku", thread: sent.thread })).json()
     s = await until((s) => s.requests.find((r) => r.id === follow.id)?.status === "done")
@@ -179,6 +250,130 @@ describe("desk end to end with a fake claude", () => {
     const e = await (await post("/api/send", { text: "codexfail", model: "gpt-test" })).json()
     s = await until((s) => s.requests.find((r) => r.id === e.id)?.status === "failed")
     assert.equal(s.requests.find((r) => r.id === e.id).result, "The model refused.")
+  })
+
+  const answered = async (id) => { await until((s) => s.requests.find((r) => r.id === id)?.status === "done"); return (await (await fetch(`${base}/api/request/${id}`)).json()) }
+  const json = async (path, body) => (await post(path, body)).json()
+
+  it("sends a running reply's sentences and current tool, and answers 204 while nothing changes", async () => {
+    const a = await json("/api/send", { text: "sleep a while", model: "opus" })
+    await until((s) => s.requests.find((r) => r.id === a.id)?.lastStep?.tool === "Bash")
+    const [live] = (await (await fetch(`${base}/api/requests?ids=${a.id},nope,constructor`)).json()).requests
+    assert.deepEqual([live.updates, live.updateCount, live.draft], [["I'll look at the folder first."], 1, "Working on it"])
+    assert.equal(live.activity[0].detail, "List files")
+    assert.ok(live.activity[0].startedAt)
+    assert.equal(live.steps, undefined)
+
+    const s = await state()
+    assert.equal((await fetch(`${base}/api/state?v=${s.version}`)).status, 204)
+    await json("/api/title", { thread: a.thread, title: "Sleeper" })
+    assert.equal((await fetch(`${base}/api/state?v=${s.version}`)).status, 200)
+
+    // Side questions: from the record for a status question, from the helper otherwise. Neither touches the queue.
+    const before = readFileSync(join(dir, "state.json"), "utf8")
+    const ask = (question, status) => json("/api/side-question", { thread: a.thread, question, status })
+    const quick = await ask("Any update?", true)
+    assert.equal(quick.recorded, true)
+    assert.match(quick.answer, /Working for[\s\S]*Now: Bash, List files[\s\S]*Latest update: Working on it/)
+    assert.deepEqual(await ask("Deploy it", true), { ok: true, send: true })
+    const full = JSON.parse((await ask("What is it doing with the notes?")).answer)
+    assert.equal(full.args[full.args.indexOf("--tools") + 1], "")
+    assert.ok(full.args.includes("--no-session-persistence") && !full.args.includes("--resume"))
+    assert.equal(full.snapshot.messages[0].waitingOn[0].tool, "Bash")
+    assert.doesNotMatch(JSON.stringify(full.snapshot), /hunter2|secret file text|List files|notes\.md/)
+    assert.equal(existsSync(full.cwd), false)
+    assert.match((await ask("oldcli")).message, /claude update/)
+    const slow = ask("slow one")
+    await new Promise((r) => setTimeout(r, 100))
+    assert.match((await ask("second")).message, /Another side question/)
+    desk.side.stop()
+    assert.equal((await slow).ok, false)
+    assert.equal((await json("/api/side-question", { thread: "constructor", question: "x" })).ok, false)
+    assert.equal((await post("/api/side-question", { thread: a.thread, question: "x" }, {})).status, 403)
+    assert.equal(readFileSync(join(dir, "state.json"), "utf8"), before)
+
+    await post("/api/stop", { id: a.id })
+    await until((s) => s.requests.find((r) => r.id === a.id)?.status === "stopped")
+    assert.deepEqual(await ask("Any update?", true), { ok: true, send: true }) // idle: the agent answers
+    const stopped = await (await fetch(`${base}/api/request/${a.id}`)).json()
+    assert.equal(stopped.steps[0].say, "I'll look at the folder first.")
+  })
+
+  it("keeps model and effort picks to their own conversation", async () => {
+    const a = await json("/api/send", { text: "pick one showargs", model: "opus", effort: "high" })
+    const b = await json("/api/send", { text: "pick two showargs", model: "haiku" })
+    const [ra, rb] = [await answered(a.id), await answered(b.id)]
+    assert.match(ra.result, /--effort high/)
+    assert.equal(ra.effort, "high")
+    assert.doesNotMatch(rb.result, /--effort/)
+    assert.equal(rb.effort, undefined)
+
+    await json("/api/model", { model: "sonnet", thread: a.thread })
+    await json("/api/effort", { effort: "auto", thread: a.thread })
+    let s = await state()
+    assert.deepEqual(s.choices[a.thread], { model: "sonnet", effort: "auto" })
+    assert.deepEqual(s.choices[b.thread], { model: "haiku", effort: "default" })
+    const c = await json("/api/send", { text: "showargs, then deploy", thread: a.thread }) // no model named: the pick applies
+    const rc = await answered(c.id)
+    assert.match(rc.result, /--model sonnet/)
+    assert.doesNotMatch(rc.result, /--effort/)
+    const d = await json("/api/send", { text: "any update?", thread: a.thread })
+    assert.equal((await answered(d.id)).effort, "low") // Auto, for a routine question
+
+    const chosen = s.chosenModel
+    await json("/api/effort", { effort: "max" })
+    s = await state()
+    assert.deepEqual([s.chosenEffort, s.chosenModel], ["max", chosen])
+    assert.equal(s.choices[b.thread].effort, "default")
+    await json("/api/effort", { effort: "default" })
+    for (const bad of ["ultra", "high' -c x='y", "constructor", null]) assert.equal((await json("/api/effort", { effort: bad })).ok, false)
+    assert.equal((await json("/api/model", { model: "constructor" })).ok, false)
+    assert.equal((await json("/api/model", { model: "opus", thread: "nope" })).ok, false)
+
+    // A picked level replaces one in DESK_EXTRA_ARGS; the default leaves it alone.
+    const extra = desk.config.extraArgs
+    desk.config.extraArgs = ["--chrome", "--effort", "low"]
+    const row = (id) => desk.args(desk.store.find(id)).join(" ")
+    assert.match(row(a.id), /--effort high .*--chrome$/)
+    assert.match(row(b.id), /--chrome --effort low$/)
+    desk.config.extraArgs = extra
+  })
+
+  it("times a Codex run's steps while it runs, and keeps those times", async () => {
+    const a = await json("/api/send", { text: "codexwait", model: "gpt-test", effort: "xhigh" })
+    const s = await until((s) => s.requests.find((r) => r.id === a.id)?.lastStep?.startedAt)
+    assert.equal(s.requests.find((r) => r.id === a.id).lastStep.approx, true)
+    const d = await answered(a.id)
+    assert.match(d.result, /model_reasoning_effort='xhigh'/)
+    const took = Date.parse(d.steps[0].endedAt) - Date.parse(d.steps[0].startedAt)
+    assert.ok(took > 1000 && took < 5000, `${took}`)
+    rmSync(desk.store.toolsFile(a.id))
+    const old = new LogReader(desk.store.runFile(a.id)).read().out()
+    assert.equal(old.steps[0].startedAt, undefined) // read again later: unknown rather than made up
+  })
+
+  it("searches titles, messages and whole replies, archived ones too", async () => {
+    const find = async (q) => (await (await fetch(`${base}/api/search?q=${encodeURIComponent(q)}`)).json()).matches
+    const a = await json("/api/send", { text: "the zebra ledger", model: "opus" })
+    await answered(a.id)
+    await json("/api/title", { thread: a.thread, title: "Stripes" })
+    await json("/api/archive", { thread: a.thread })
+    assert.deepEqual((await find("ZEBRA dashboard stripes")).map((m) => m.thread), [a.thread])
+    assert.match((await find("zebra"))[0].excerpt, /the zebra ledger/)
+    assert.deepEqual([await find("zebra unicorn"), await find("  ")], [[], []])
+  })
+
+  it("opens a state file from before picks and efforts existed", () => {
+    const old = mkdtempSync(join(tmpdir(), "desk-old-"))
+    writeFileSync(join(old, "state.json"), JSON.stringify({ requests: [
+      { id: "aaaaaa", thread: "t1", text: "x", model: "haiku", status: "done", at: "2026-01-01T00:00:00Z", result: "ok" },
+      { id: "bbbbbb", thread: "t2", text: "y", model: "retired-model", status: "done", at: "2026-01-01T00:00:00Z", result: "ok" },
+    ], titles: {}, needsDone: {}, archived: {}, model: "opus" }))
+    const { desk: d } = createDesk(loadConfig({ DESK_DATA: old, DESK_CLAUDE: FAKE, DESK_CODEX: "/nonexistent" }))
+    const s = d.snapshot()
+    assert.deepEqual(s.choices, { t1: { model: "haiku", effort: "default" }, t2: { model: "opus", effort: "default" } })
+    assert.equal(d.detail("aaaaaa").stepCount, 0)
+    rmSync(old, { recursive: true, force: true })
   })
 
   it("adds permission rules only after the on-screen confirmation, with a backup", async () => {
@@ -254,8 +449,8 @@ describe("permission confirmation", () => {
 
 describe("config", () => {
   it("hides OpenAI models when the Codex CLI is missing or switched off", () => {
-    assert.deepEqual(Object.keys(loadConfig({ DESK_CODEX: "/nonexistent/codex", DESK_OPENAI_MODELS: "gpt-x" }).models), ["opus", "sonnet", "haiku"])
-    assert.deepEqual(Object.keys(loadConfig({ DESK_CODEX: FAKE_CODEX, DESK_OPENAI_MODELS: "off" }).models), ["opus", "sonnet", "haiku"])
+    assert.deepEqual(Object.keys(loadConfig({ DESK_CODEX: "/nonexistent/codex", DESK_OPENAI_MODELS: "gpt-x" }).models), ["fable", "opus", "sonnet", "haiku"])
+    assert.deepEqual(Object.keys(loadConfig({ DESK_CODEX: FAKE_CODEX, DESK_OPENAI_MODELS: "off" }).models), ["fable", "opus", "sonnet", "haiku"])
     assert.equal(loadConfig({ DESK_CODEX: FAKE_CODEX, DESK_OPENAI_MODELS: "gpt-x=GPT X" }).models["gpt-x"].label, "GPT X")
   })
   it("refuses a reachable host without a token", () => {

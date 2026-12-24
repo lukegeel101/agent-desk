@@ -4,12 +4,17 @@
 // new one the messages it has not seen. Conversations answer one message at a time; up to maxParallel run at once.
 import { spawn } from "node:child_process"
 import { randomBytes, randomUUID } from "node:crypto"
-import { closeSync, existsSync, openSync, readFileSync, statSync } from "node:fs"
+import { closeSync, existsSync, openSync, readFileSync, writeFileSync } from "node:fs"
 
+import { EFFORT_LEVELS, EFFORTS } from "./config.mjs"
 import { deskSettingsFile } from "./permissions.mjs"
-import { codexContext, linksFrom, modelLabel, needsFromReply, readProgress, short } from "./progress.mjs"
+import { codexContext, linksFrom, LogReader, modelLabel, needsFromReply, readLog, readProgress, short } from "./progress.mjs"
+import { routineQuestion } from "./questions.mjs"
+import { SideQuestions } from "./side.mjs"
 
 const LIST_CUT = 600 // characters of each reply sent with the list; the page fetches the rest per message
+const LIVE_UPDATES = 4 // of a running reply's sentences sent on every poll; the page asks for the rest when it shows them
+const CLOCK_MS = 1000
 const KILL_GRACE_MS = 5000
 const TITLE_PROMPT = "Write a title of 3 to 7 words for the request below, as a to-do list would name it. Reply with the title only: no quotes, no punctuation at the end."
 
@@ -35,12 +40,16 @@ function childEnv(extra) {
   return env
 }
 
+// DESK_EXTRA_ARGS without its own --effort, for a message whose level was picked on the page.
+const withoutEffort = (args) => args.filter((a, i) => a !== "--effort" && args[i - 1] !== "--effort" && !a.startsWith("--effort="))
+
 export class Desk {
   constructor(config, store, { onChange } = {}) {
     this.config = config
     this.store = store
     this.models = config.models
-    this.jobs = new Map() // request id -> { child, timer, timedOut }
+    this.jobs = new Map() // request id -> { child, reader, timer, clock, timedOut }
+    this.side = new SideQuestions(this)
     this.onChange = onChange || (() => {})
   }
 
@@ -54,16 +63,56 @@ export class Desk {
     this.pump()
   }
 
-  send({ text, model, thread }) {
+  childEnv(extra) { return childEnv(extra) }
+
+  // The parsed progress of a message's run. A run in progress is read by its own job, which also dates events that
+  // carry no time (Codex prints none); any other log is only parsed, so an old run never gets made-up times.
+  progress(r, limit = null) {
+    const job = this.jobs.get(r.id)
+    if (job) return job.reader.read(now()).out(limit)
+    const log = readLog(this.store.runFile(r.id))
+    if (log.codex) try { log.useTimes(JSON.parse(readFileSync(this.store.toolsFile(r.id), "utf8"))) } catch { /* none kept */ }
+    return log.out(limit)
+  }
+
+  offers(model) { return typeof model === "string" && Object.hasOwn(this.models, model) }
+
+  // What the next message of a conversation runs with: the pick made for it on the page, else what its newest message
+  // used, else the defaults for new conversations.
+  choice(thread, last = this.store.thread(thread).at(-1)) {
+    const picks = this.store.state.threadPicks
+    const pick = Object.hasOwn(picks, thread) ? picks[thread] : {}
+    return {
+      model: [pick.model, last?.model].find((m) => this.offers(m)) || this.chosenModel(),
+      effort: [pick.effort, last && (last.effortMode || "default")].find((e) => EFFORTS.includes(e)) || this.chosenEffort(),
+    }
+  }
+
+  // Saves a pick for one conversation, or without one as the default for new conversations.
+  pick(key, value, thread) {
+    const s = this.store.state
+    if (!thread) s[key] = value
+    else {
+      if (!this.store.thread(thread).length) return { ok: false, message: "That conversation no longer exists." }
+      s.threadPicks[thread] = { ...s.threadPicks[thread], [key]: value }
+    }
+    this.store.save()
+    return { ok: true }
+  }
+
+  send({ text, model, effort, thread }) {
     const body = String(text || "").trim()
     if (!body) return { ok: false, message: "Type a message first." }
     if (body.length > 20000) return { ok: false, message: "That message is over 20,000 characters." }
-    const pick = this.models[model] ? model : this.chosenModel()
     if (thread && !this.store.thread(thread).length) return { ok: false, message: "That conversation no longer exists." }
     const id = randomBytes(6).toString("hex")
     const threadId = thread || randomUUID()
+    const next = this.choice(threadId)
+    if (this.offers(model)) next.model = model
+    if (EFFORTS.includes(effort)) next.effort = effort
+    delete this.store.state.threadPicks[threadId] // from here on the message itself carries the pick
     if (this.store.state.archived[threadId]) { delete this.store.state.archived[threadId] }
-    this.store.add({ id, thread: threadId, text: body, model: pick, provider: this.models[pick].provider, at: now(), status: "queued" })
+    this.store.add({ id, thread: threadId, text: body, model: next.model, effortMode: next.effort, provider: this.models[next.model].provider, at: now(), status: "queued" })
     this.pump()
     return { ok: true, id, thread: threadId }
   }
@@ -86,20 +135,19 @@ export class Desk {
   }
 
   stopAll() {
+    this.side.stop()
     for (const [id, job] of this.jobs) { this.store.update(id, { stopRequested: true }); killGroup(job.child.pid, "SIGTERM") }
   }
 
   chosenModel() {
     const m = this.store.state.model || this.config.defaultModel
-    return this.models[m] ? m : "sonnet"
+    return this.offers(m) ? m : "sonnet"
   }
 
-  setModel(model) {
-    if (!this.models[model]) return { ok: false, message: "Unknown model." }
-    this.store.state.model = model
-    this.store.save()
-    return { ok: true }
-  }
+  chosenEffort() { return EFFORTS.includes(this.store.state.effort) ? this.store.state.effort : "default" }
+
+  setModel(model, thread) { return this.offers(model) ? this.pick("model", model, thread) : { ok: false, message: "Unknown model." } }
+  setEffort(effort, thread) { return EFFORTS.includes(effort) ? this.pick("effort", effort, thread) : { ok: false, message: "Unknown effort." } }
 
   setTitle(thread, title) {
     const clean = String(title || "").replace(/\s+/g, " ").trim().slice(0, 160)
@@ -178,7 +226,8 @@ export class Desk {
       args.push("-c", "sandbox_mode='workspace-write'")
       if (mode === "auto") args.push("-c", "approval_policy='on-request'", "-c", "approvals_reviewer='auto_review'")
     }
-    if (this.config.effort) args.push("-c", `model_reasoning_effort='${this.config.effort}'`)
+    const effort = r.effort || this.config.effort
+    if (effort) args.push("-c", `model_reasoning_effort='${effort}'`)
     return [...args, ...(session ? [session] : []), "-"]
   }
 
@@ -187,14 +236,23 @@ export class Desk {
     const resume = this.sameProvider(r).length > 0
     const args = ["-p", "--model", r.model, "--output-format", "stream-json", "--verbose", "--include-partial-messages",
       "--permission-mode", this.config.permissionMode, "--append-system-prompt", this.config.systemPrompt]
-    if (this.config.effort) args.push("--effort", this.config.effort)
+    const effort = r.effort || this.config.effort
+    if (effort) args.push("--effort", effort)
     // Rules added from the page for "this desk's runs only" (permissions.mjs).
     if (existsSync(deskSettingsFile(this.config))) args.push("--settings", deskSettingsFile(this.config))
-    args.push(...(resume ? ["--resume", r.thread] : ["--session-id", r.thread]), ...this.config.extraArgs)
+    args.push(...(resume ? ["--resume", r.thread] : ["--session-id", r.thread]), ...(r.effort ? withoutEffort(this.config.extraArgs) : this.config.extraArgs))
     return args
   }
 
+  // The level this message was given: a picked one, or low when Auto recognises a routine question. Unset means the
+  // default, which is DESK_EFFORT or the CLI's own.
+  effortOf(r) {
+    if (EFFORT_LEVELS.includes(r.effortMode)) return r.effortMode
+    return r.effortMode === "auto" && routineQuestion(r.text) ? "low" : undefined
+  }
+
   start(r) {
+    r.effort = this.effortOf(r)
     const out = openSync(this.store.runFile(r.id), "a")
     const err = openSync(this.store.errFile(r.id), "a")
     const binary = this.providerOf(r) === "openai" ? this.config.codex : this.config.claude
@@ -210,7 +268,9 @@ export class Desk {
       return
     }
     closeSync(out); closeSync(err) // the child holds its own copies
-    const job = { child, timedOut: false }
+    const job = { child, timedOut: false, reader: new LogReader(this.store.runFile(r.id)) }
+    // Codex events carry no time, so its log is read every second to see when each step starts and ends.
+    if (this.providerOf(r) === "openai") job.clock = setInterval(() => job.reader.read(now()), CLOCK_MS).unref()
     job.timer = setTimeout(() => {
       job.timedOut = true
       killGroup(child.pid, "SIGTERM")
@@ -228,9 +288,13 @@ export class Desk {
     const job = this.jobs.get(id)
     if (!job) return
     clearTimeout(job.timer)
+    clearInterval(job.clock)
     this.jobs.delete(id)
     const r = this.store.find(id)
-    const p = readProgress(this.store.runFile(id))
+    const read = job.reader.read(now())
+    const times = read.seenTimes()
+    if (times) try { writeFileSync(this.store.toolsFile(id), JSON.stringify(times)) } catch { /* the times are a nicety */ }
+    const p = read.out()
     const res = p.result
     let status = "done"
     let error = startError || ""
@@ -260,6 +324,7 @@ export class Desk {
       contextWindow: held?.window || p.usage.contextWindow || this.models[r.model]?.window || undefined,
       modelLabel: (openai ? this.models[r.model]?.label || r.model : modelLabel(p.usage.modelId)) || undefined, browserCalls: p.usage.browserCalls || undefined,
       subagents: p.usage.subagents || undefined, refused: res?.refused?.length ? res.refused.slice(0, 20) : undefined,
+      stepCount: p.stepCount || undefined,
       needs: status === "done" ? needsFromReply(text) : undefined, links: linksFrom(text),
     }
     this.store.update(r.id, patch)
@@ -297,15 +362,16 @@ export class Desk {
   // What the page polls: every message (newest first, replies cut), titles, open to-dos and settings.
   snapshot() {
     const s = this.store.state
-    const live = {}
+    const choices = {}, seen = new Map()
+    for (const r of s.requests) seen.set(r.thread, r)
+    for (const [thread, last] of seen) choices[thread] = this.choice(thread, last)
     const requests = [...s.requests].reverse().map((r) => {
       const row = { ...r, pid: undefined, session: undefined }
       if (r.status === "running") {
-        const p = readProgress(this.store.runFile(r.id), 1)
+        const p = this.progress(r, 1)
         row.lastStep = p.steps[0] || null
         row.modelLabel = (this.providerOf(r) === "openai" ? this.models[r.model]?.label : modelLabel(p.usage.modelId)) || undefined
         row.contextTokens = p.usage.contextTokens || undefined
-        live[r.id] = true
       }
       if (row.result && row.result.length > LIST_CUT) row.result = row.result.slice(0, LIST_CUT)
       if (s.needsDone[r.id]) row.needs = undefined
@@ -316,24 +382,33 @@ export class Desk {
     for (const r of s.requests) if (r.modelLabel && this.models[r.model]) labels[r.model] = r.modelLabel
     return {
       generatedAt: now(), requests, titles: s.titles, archived: s.archived, models: labels, providers,
-      chosenModel: this.chosenModel(), timeoutSeconds: this.config.timeoutSeconds, maxParallel: this.config.maxParallel,
+      chosenModel: this.chosenModel(), chosenEffort: this.chosenEffort(), choices, efforts: EFFORTS, defaultEffort: this.config.effort, timeoutSeconds: this.config.timeoutSeconds, maxParallel: this.config.maxParallel,
       workdir: this.config.workdir, permissionMode: this.config.permissionMode,
     }
   }
 
-  detail(id) {
+  // One message for the open conversation. Everything about a finished one except its steps is in the state file, so its
+  // log is read only with `full`, when the page opens its steps. A running one brings its newest sentences and what it is
+  // doing now, and with `full` all of both.
+  detail(id, full = true) {
     const r = this.store.find(id)
     if (!r) return null
-    const p = readProgress(this.store.runFile(id), 300)
-    let stderr = ""
+    const row = { ...r, pid: undefined, session: undefined, needs: this.store.state.needsDone[id] ? undefined : r.needs }
+    const running = r.status === "running"
+    if (running || full) {
+      const p = this.progress(r, 300)
+      Object.assign(row, { stepCount: p.stepCount, draft: p.draft })
+      if (running) Object.assign(row, { updates: full ? p.updates : p.updates.slice(-LIVE_UPDATES), updateCount: p.updateCount, activity: p.activity })
+      if (full) row.steps = p.steps
+    }
+    if (full || r.status === "failed") row.stderr = this.stderr(id)
+    return row
+  }
+
+  stderr(id) {
     try {
       const file = this.store.errFile(id)
-      const size = statSync(file).size
-      stderr = readFileSync(file, "utf8").slice(Math.max(0, size - 8000))
-    } catch { /* no error output */ }
-    return {
-      ...r, pid: undefined, session: undefined, needs: this.store.state.needsDone[id] ? undefined : r.needs,
-      steps: p.steps, stepCount: p.stepCount, draft: p.draft, stderr,
-    }
+      return readFileSync(file, "utf8").slice(-8000)
+    } catch { return "" }
   }
 }
