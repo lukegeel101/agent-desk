@@ -4,18 +4,20 @@ import { Sparkles, Volume2, VolumeX } from "lucide-react"
 
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { cn } from "@/lib/utils"
-import { filterThreads, isActive, useDesk, type Filter, type State, type Thread } from "@/shared/desk"
-import { flash as showFlash, sendMessage } from "@/shared/actions"
+import { filterThreads, isActive, useDesk, useSearch, type Choice, type Filter, type State, type Thread } from "@/shared/desk"
+import { askSide, flash as showFlash, saveEffort, saveModel, sendMessage } from "@/shared/actions"
 import { Composer } from "./app/Composer"
 import { Conversation } from "./app/Conversation"
-import { IDEAS } from "./app/lib"
+import { EFFORT_HELP, effortOptions, IDEAS } from "./app/lib"
 import { FoldedStrip, StripCount } from "./app/panels"
 import { useSeen } from "./app/seen"
+import { SideQuestion, type Sides } from "./app/SideQuestion"
 import { useFinishPop } from "./app/sound"
 import { useSystemDark } from "./app/theme"
 import { ThreadList } from "./app/ThreadList"
 import { usePanel } from "./app/usePanel"
 import Badge12 from "./app/ui/badge-12"
+import Select10 from "./app/ui/select-10"
 import "./app/wm.css"
 
 function useNow() {
@@ -49,13 +51,18 @@ export default function App() {
   const [filter, setFilter] = useState<Filter>("all")
   const [listOpen, setListOpen] = usePanel("list")
   const [pane, setPane] = useState<"list" | "convo">(() => (location.hash.slice(1) ? "convo" : "list"))
-  const shown = useMemo(() => filterThreads(threads, filter), [threads, filter])
+  const [query, setQuery] = useState("")
+  const search = useSearch(query)
+  const matches = search?.matches
+  const shown = useMemo(() => !query.trim() ? filterThreads(threads, filter) : threads.filter((t) => matches?.has(t.id)), [threads, filter, query, matches])
   const sound = useFinishPop(threads, !!state)
 
   const [text, setTextState] = useState(() => loadDraft(current))
   const setText = (v: string) => { setTextState(v); saveDraft(current, v) }
   const [sending, setSending] = useState(false)
-  const [modelPick, setModelPick] = useState<string | null>(null)
+  // Picks the server has not confirmed yet, each under its own conversation ("" for a new one).
+  const [picks, setPicks] = useState<Record<string, Partial<Choice>>>({})
+  const [sides, setSides] = useState<Sides>({})
   const box = useRef<HTMLTextAreaElement>(null)
 
   const select = (id: string | null) => {
@@ -100,6 +107,18 @@ export default function App() {
     if (done) showFlash(`Finished: ${done.text.slice(0, 60)}`)
   }, [state])
 
+  // A pick is only needed until the server reports the same value; dropping it lets a later change from elsewhere show.
+  useEffect(() => {
+    if (!state) return
+    setPicks((all) => {
+      const left = Object.entries(all).filter(([id, p]) => {
+        const has: Choice | undefined = id ? state.choices[id] : { model: state.chosenModel, effort: state.chosenEffort }
+        return !!has && ((p.model && p.model !== has.model) || (p.effort && p.effort !== has.effort))
+      })
+      return left.length === Object.keys(all).length ? all : Object.fromEntries(left)
+    })
+  }, [state])
+
   // The open conversation's finished replies count as read; the tab title shows how many are unread elsewhere.
   useEffect(() => { if (t) markSeen(t) }, [t, markSeen])
   const unreadTotal = threads.reduce((n, x) => n + (x.id === current ? 0 : unread(x)), 0)
@@ -138,43 +157,64 @@ export default function App() {
   if (!state) {
     return (
       <div className="flex h-dvh items-center justify-center bg-background text-sm text-muted-foreground">
-        {error ? `The server did not answer (${error}); retrying.` : "Loading conversations..."}
+        {error ? `${error}. Retrying.` : "Loading conversations..."}
       </div>
     )
   }
 
-  const model = modelPick ?? state.chosenModel
-  const send = async () => {
-    const body = text.trim()
+  // What the next message runs with: a pick still on its way to the server, else what the server says for this conversation.
+  const saved = (t && state.choices[t.id]) || { model: state.chosenModel, effort: state.chosenEffort }
+  const { model, effort } = { ...saved, ...picks[t?.id || ""] }
+  const pick = async (key: keyof Choice, value: string) => {
+    const id = t?.id || null
+    const forget = () => setPicks((all) => all[id || ""]?.[key] === value ? { ...all, [id || ""]: { ...all[id || ""], [key]: undefined } } : all)
+    setPicks((all) => ({ ...all, [id || ""]: { ...all[id || ""], [key]: value } }))
+    const res = await (key === "model" ? saveModel : saveEffort)(value, id)
+    if (!res?.ok) forget()
+  }
+  const send = async (again?: string) => {
+    const body = (again ?? text).trim()
     if (!body || sending) return
     const sentFrom = current
+    const clear = () => { if (again === undefined) { saveDraft(sentFrom, ""); if (keyState.current.current === sentFrom) setTextState("") } }
     setSending(true)
     try {
-      const res = await sendMessage(body, model, t ? t.id : null)
+      // "Any update?" to a conversation that is working is answered from its record instead of waiting behind the run.
+      if (again === undefined && t && body.length <= 80 && t.items.some((r) => r.status === "running")) {
+        const quick = await askSide(t.id, body, true)
+        if (quick.ok && !quick.send) {
+          setSides((all) => ({ ...all, [t.id]: { ...all[t.id], open: true, pending: false, error: "", asked: body, answer: quick.answer, asOf: quick.asOf, recorded: true, turn: Symbol() } }))
+          clear()
+          return
+        }
+      }
+      const res = await sendMessage(body, model, effort, t ? t.id : null)
       if (!res?.ok) return
-      saveDraft(sentFrom, "")
-      setTextState("")
+      clear()
+      setPicks((all) => ({ ...all, [t?.id || ""]: {} }))
       if (res.thread) { setCurrent(res.thread); setPane("convo"); history.replaceState(null, "", `${location.pathname}#${res.thread}`) }
       showFlash("Sent. It starts within a second.")
     } finally { setSending(false) }
   }
-  const composer = (
-    <Composer t={t} state={state} text={text} setText={setText} model={model} setModel={setModelPick}
+  const composer = (<>
+    {t && <SideQuestion thread={t.id} working={t.items.some((r) => r.status === "running")} sides={sides} setSides={setSides} onSend={(q) => void send(q)} />}
+    <Composer t={t} state={state} text={text} setText={setText} model={model} setModel={(v) => void pick("model", v)} effort={effort} setEffort={(v) => void pick("effort", v)}
       flash={flash} now={now} boxRef={box} onSend={() => void send()} sending={sending} onArchived={() => select(null)} />
-  )
+  </>)
+  const effortControl = <Select10 compact label="Effort" value={effort} onValueChange={(v) => void pick("effort", v)} groups={effortOptions(state)} title={EFFORT_HELP} />
   const startNew = () => { select(null); setPane("convo"); setTimeout(() => box.current?.focus(), 0) }
 
   return (
     <TooltipProvider delay={300}>
       <div className="flex h-dvh min-h-0 flex-col bg-background text-foreground antialiased">
-        <TopBar state={state} threads={threads} onFilter={(f) => { setFilter(f); setPane("list") }} sound={sound} />
+        <TopBar state={state} threads={threads} onFilter={(f) => { setQuery(""); setFilter(f); setPane("list") }} sound={sound} />
         <div className={cn("grid min-h-0 flex-1 grid-cols-1 grid-rows-[minmax(0,1fr)]",
           listOpen ? "md:grid-cols-[340px_minmax(0,1fr)] lg:grid-cols-[380px_minmax(0,1fr)]" : "md:grid-cols-[44px_minmax(0,1fr)]")}>
           <div className={cn("min-h-0 md:flex md:flex-col", pane === "list" ? "flex flex-col" : "hidden")}>
             {/* Folded on a wide screen it is a strip; a phone always shows the whole list (one pane at a time). */}
             <div className={cn("min-h-0 flex-1 flex-col", listOpen ? "flex" : "flex md:hidden")}>
               <ThreadList threads={threads} shown={shown} filter={filter} onFilter={setFilter} current={current}
-                onSelect={select} onNew={startNew} now={now} unread={unread} onFold={() => setListOpen(false)} />
+                onSelect={select} onNew={startNew} now={now} unread={unread} onFold={() => setListOpen(false)} query={query} onQuery={setQuery} search={search} />
             </div>
             {!listOpen && (
               <FoldedStrip side="left" label="Conversations" onOpen={() => setListOpen(true)} className="hidden md:flex">
@@ -186,7 +226,7 @@ export default function App() {
           </div>
           <div className={cn("min-h-0 min-w-0 md:flex", pane === "convo" ? "flex" : "hidden")}>
             {t
-              ? <Conversation key={t.id} t={t} state={state} now={now} composer={composer} onBack={() => setPane("list")} />
+              ? <Conversation key={t.id} t={t} state={state} now={now} composer={composer} onBack={() => setPane("list")} effortControl={effortControl} />
               : <Intro state={state} onIdea={(i) => { setText(i); box.current?.focus() }} composer={composer} onBack={() => setPane("list")} />}
           </div>
         </div>

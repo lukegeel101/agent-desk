@@ -6,20 +6,22 @@ import { Button } from "@/components/ui/button"
 import { Kbd } from "@/components/ui/kbd"
 import { cn } from "@/lib/utils"
 import { fmtTok, type State, type Thread } from "@/shared/desk"
-import { archive, saveModel } from "@/shared/actions"
-import { lastModelRun, modelName, modelOptions } from "./lib"
+import { archive } from "@/shared/actions"
+import { EFFORT_HELP, effortOptions, lastModelRun, modelName, modelOptions } from "./lib"
 import { PermissionPanel } from "./Permission"
 import Select10 from "./ui/select-10"
 import Textarea14 from "./ui/textarea-14"
 import Tooltip8 from "./ui/tooltip-8"
 
-export function Composer({ t, state, text, setText, model, setModel, flash, now, boxRef, onSend, sending, onArchived }: {
+export function Composer({ t, state, text, setText, model, setModel, effort, setEffort, flash, now, boxRef, onSend, sending, onArchived }: {
   t: Thread | null
   state: State
   text: string
   setText: (v: string) => void
   model: string
   setModel: (v: string) => void
+  effort: string
+  setEffort: (v: string) => void
   flash: string | null
   now: number
   boxRef: RefObject<HTMLTextAreaElement | null>
@@ -68,8 +70,9 @@ export function Composer({ t, state, text, setText, model, setModel, flash, now,
       </div>
       {perm.open && <PermissionPanel key={perm.n} state={state} seed={perm.seed} />}
       <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-2">
-        <Select10 label="Model" value={model} onValueChange={(v) => { setModel(v); void saveModel(v) }}
-          groups={modelOptions(state.models, state.providers)} title="Saved on the server, so every browser sends the same model. You can change it between messages of one conversation." />
+        <Select10 label="Model" value={model} onValueChange={setModel}
+          groups={modelOptions(state.models, state.providers)} title={t ? "For this conversation. You can change it between messages." : "Also becomes the default for new conversations."} />
+        <Select10 label="Effort" value={effort} onValueChange={setEffort} groups={effortOptions(state)} wide={false} title={EFFORT_HELP} />
         <Button type="button" variant="outline" size="xs" className="gap-1 rounded-full" aria-expanded={perm.open} aria-controls="desk-perm-panel"
           title="Add a Claude Code permission rule without opening a terminal"
           onClick={() => setPerm((p) => ({ open: !p.open, seed: "", n: p.n + 1 }))}>

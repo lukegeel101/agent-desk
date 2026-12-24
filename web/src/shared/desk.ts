@@ -1,12 +1,15 @@
-// Data layer: polls the server's /api/state, groups messages into conversations, and loads full replies and live
-// steps per message from /api/request/<id>. Writes live in actions.ts.
+// Data layer: polls the server's /api/state (an empty answer while nothing changed), groups messages into conversations,
+// and loads the replies on screen together from /api/requests. A message's steps come from /api/request/<id> only while
+// they are open. Writes live in actions.ts.
 import DOMPurify from "dompurify"
 import { marked } from "marked"
 import { useEffect, useMemo, useRef, useState } from "react"
 
 export type Status = "queued" | "running" | "done" | "failed" | "stopped" | "cancelled"
 
-export interface Step { tool?: string; detail?: string; say?: string }
+// `open` until the tool returns. `approx`: the CLI gave no time, so these are the seconds at which the server saw it.
+export interface Step { tool?: string; detail?: string; say?: string; startedAt?: string; endedAt?: string; approx?: boolean; open?: boolean }
+export interface Choice { model: string; effort: string }
 export interface Link { url: string; label: string }
 
 export interface Request {
@@ -15,6 +18,8 @@ export interface Request {
   text: string
   model: string
   provider?: "claude" | "openai"
+  effort?: string // the level it ran at, when one was picked or Auto chose one
+  stepCount?: number
   modelLabel?: string
   at: string
   startedAt?: string
@@ -38,16 +43,25 @@ export interface Request {
   stopRequested?: boolean
 }
 
-export interface Detail extends Request { steps?: Step[]; stepCount?: number; draft?: string; stderr?: string }
+export interface Detail extends Request {
+  steps?: Step[]; draft?: string; stderr?: string
+  updates?: string[]; updateCount?: number // the agent's own sentences so far, newest last, and how many there are in all
+  activity?: Step[] // the tool calls in progress
+}
 
 export interface State {
   generatedAt: string
+  version: string
   requests: Request[] // newest first
   titles: Record<string, string>
   archived: Record<string, string>
   models: Record<string, string> // alias -> label, e.g. opus -> "Opus 5.5"
   providers: Record<string, "claude" | "openai"> // alias -> which CLI runs it
-  chosenModel: string
+  chosenModel: string // the defaults for a new conversation
+  chosenEffort: string
+  choices: Record<string, Choice> // conversation -> what its next message runs with
+  efforts: string[]
+  defaultEffort: string // DESK_EFFORT, or empty for the CLI's own default
   permission: { confirm: "dialog" | "none" | "unavailable"; scopes: { id: string; label: string; path: string }[] }
   timeoutSeconds: number
   maxParallel: number
@@ -181,14 +195,21 @@ export function useDesk() {
     let stop = false
     let timer: ReturnType<typeof setTimeout>
     let busy = true
+    let version = ""
     const tick = async () => {
       clearTimeout(timer)
       try {
-        const res = await fetch("/api/state", { cache: "no-store" })
-        if (!res.ok) throw new Error(`the server answered ${res.status}`)
-        const body = (await res.json()) as State
-        busy = body.requests.some(isActive)
-        if (!stop) { setState((prev) => shareRequests(prev, body)); setError(null) }
+        const res = await fetch(`/api/state?v=${version}`, { cache: "no-store" })
+        if (!res.ok) throw new Error(`The server answered ${res.status}`)
+        if (res.status !== 204) {
+          const body = (await res.json()) as State
+          // The page is read from disk and the server is not, so after an update the page can be ahead of it.
+          if (!body.choices) throw new Error("This page is newer than the running server: restart Agent Desk")
+          version = body.version
+          busy = body.requests.some(isActive)
+          if (!stop) setState((prev) => shareRequests(prev, body))
+        }
+        if (!stop) setError(null)
       } catch (e) {
         if (!stop) setError(e instanceof Error ? e.message : String(e))
       }
@@ -209,9 +230,11 @@ export function useDesk() {
   return { state, threads, error }
 }
 
-// Full detail (steps, live draft) for a conversation's newest `recent` messages and any still running; running ones
-// refresh every second. Older messages fall back to their list row.
-export function useDetails(thread: Thread | undefined, recent = 40) {
+const BATCH = 40 // the most messages the server sends in one call
+
+// The full reply, or the live sentences and draft, of a conversation's newest `recent` messages (the ones on screen) and
+// any still running; running ones refresh every second. Older messages fall back to their list row.
+export function useDetails(thread: Thread | undefined, recent: number) {
   const [details, setDetails] = useState<Record<string, Detail>>({})
   const cache = useRef<Record<string, Detail>>({})
   const threadRef = useRef(thread)
@@ -226,15 +249,17 @@ export function useDetails(thread: Thread | undefined, recent = 40) {
     const load = async () => {
       const now = threadRef.current || t
       const wanted = now.items.filter((r, i) => i >= now.items.length - recent || isActive(r))
-      await Promise.all(wanted.map(async (r) => {
-        const had = cache.current[r.id]
-        if (had && had.status === r.status && !isActive(r) && sameJson(had.needs, r.needs)) return
+        .filter((r) => {
+          const had = cache.current[r.id]
+          return r.status !== "queued" && !(had && had.status === r.status && !isActive(r) && sameJson(had.needs, r.needs))
+        })
+      for (let i = 0; i < wanted.length; i += BATCH) {
         try {
-          const d = (await (await fetch(`/api/request/${r.id}`, { cache: "no-store" })).json()) as Detail
-          cache.current[r.id] = d
-          if (alive) setDetails((prev) => ({ ...prev, [r.id]: d }))
-        } catch { /* keep the list row; the next load tries again */ }
-      }))
+          const res = await fetch(`/api/requests?ids=${wanted.slice(i, i + BATCH).map((r) => r.id).join(",")}`, { cache: "no-store" })
+          for (const d of ((await res.json()) as { requests: Detail[] }).requests) cache.current[d.id] = d
+          if (alive) setDetails({ ...cache.current })
+        } catch { /* keep the list rows; the next load tries again */ }
+      }
       if (alive && (threadRef.current || t).items.some((r) => r.status === "running")) timer = setTimeout(load, 1000)
     }
     setDetails({ ...cache.current })
@@ -242,6 +267,49 @@ export function useDetails(thread: Thread | undefined, recent = 40) {
     return () => { alive = false; clearTimeout(timer) }
   }, [sig, recent])
   return details
+}
+
+// Everything about one message, steps included, while something on screen shows it; a running one refreshes.
+export function useFullDetail(id: string, open: boolean, running: boolean) {
+  const [detail, setDetail] = useState<Detail | null>(null)
+  useEffect(() => {
+    if (!open) return
+    let alive = true
+    let timer: ReturnType<typeof setTimeout>
+    const load = async () => {
+      let got = false
+      try {
+        const res = await fetch(`/api/request/${id}`, { cache: "no-store" })
+        got = res.ok
+        const d = got ? ((await res.json()) as Detail) : null
+        if (alive && d) setDetail(d)
+      } catch { /* tried again below */ }
+      if (alive && (running || !got)) timer = setTimeout(load, got ? 1000 : 3000)
+    }
+    void load()
+    return () => { alive = false; clearTimeout(timer) }
+  }, [id, open, running])
+  return detail
+}
+
+// Conversations matching a search, or null while the box is empty: id -> an excerpt. Searched on the server, which has
+// the whole replies.
+export function useSearch(query: string) {
+  const q = query.trim()
+  const [found, setFound] = useState<{ q: string; matches: Map<string, string> } | null>(null)
+  useEffect(() => {
+    if (!q) return
+    const stop = new AbortController()
+    const timer = setTimeout(async () => {
+      try {
+        const res = await fetch(`/api/search?q=${encodeURIComponent(q)}`, { cache: "no-store", signal: stop.signal })
+        const body = (await res.json()) as { matches: { thread: string; excerpt: string }[] }
+        setFound({ q, matches: new Map(body.matches.map((m) => [m.thread, m.excerpt])) })
+      } catch { /* typing went on, or the server is away; the last results stay */ }
+    }, 180)
+    return () => { clearTimeout(timer); stop.abort() }
+  }, [q])
+  return q ? { matches: found?.matches || null, pending: found?.q !== q } : null
 }
 
 export type Filter = "all" | "active" | "needs" | "archived"

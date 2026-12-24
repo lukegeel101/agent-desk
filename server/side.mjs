@@ -30,7 +30,7 @@ export function snapshotOf(desk, thread) {
       if (r.status !== "running") return row
       const p = desk.progress(r)
       return {
-        ...row, steps: p.stepCount, saidSoFar: p.updates.slice(-8).map((u) => cut(u, 600)), writing: cut(p.draft, 600) || undefined,
+        ...row, steps: p.stepCount, recentTools: p.steps.filter((s) => s.tool).slice(-12).map((s) => ({ tool: s.tool, state: s.open ? "running" : "returned" })), saidSoFar: p.updates.slice(-8).map((u) => cut(u, 600)), writing: cut(p.draft, 600) || undefined,
         waitingOn: p.activity.slice(0, 8).map(({ tool, startedAt, approx }) => ({ tool, startedAt, approximate: approx })),
       }
     }),

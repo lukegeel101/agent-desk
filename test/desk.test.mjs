@@ -280,6 +280,7 @@ describe("desk end to end with a fake claude", () => {
     assert.equal(full.args[full.args.indexOf("--tools") + 1], "")
     assert.ok(full.args.includes("--no-session-persistence") && !full.args.includes("--resume"))
     assert.equal(full.snapshot.messages[0].waitingOn[0].tool, "Bash")
+    assert.deepEqual(full.snapshot.messages[0].recentTools, [{ tool: "Read", state: "returned" }, { tool: "Bash", state: "running" }])
     assert.doesNotMatch(JSON.stringify(full.snapshot), /hunter2|secret file text|List files|notes\.md/)
     assert.equal(existsSync(full.cwd), false)
     assert.match((await ask("oldcli")).message, /claude update/)
