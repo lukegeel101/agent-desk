@@ -63,3 +63,30 @@ That refusal is the point of the dialog: the test now injects a stand-in for the
 
 CI runs on Linux without `zenity`, so the desk decided it had no way to ask and refused the write before the test's stand-in dialog was ever called.
 Fix: `createDesk(config, { confirm })` treats an injected confirmation as a dialog on any platform; the platform rules themselves are tested separately with the platform passed in.
+
+## The agent's sentences between tool calls arrive as `thinking` blocks
+
+The live view showed only "latest tool: detail", while the Claude app showed full sentences for the same run.
+Claude Code's stream-json prints those sentences as `thinking` blocks that hold text; the model's private reasoning is a `thinking` block with an empty string.
+Fix: `Progress.say()` keeps every non-empty text and thinking block of the main agent, and skips helper agents' (`parent_tool_use_id`).
+
+## A finished text block repeats the words already streamed
+
+With partial messages on, a text block is first streamed as the draft and then arrives whole, so a list of sentences beside the draft showed the last one twice.
+Fix: a text block of the message being streamed joins the list only when the draft goes, by message id rather than by comparing text.
+
+## Codex events carry no time, and dating them on read invents times
+
+Claude Code stamps its events; `codex exec --json` does not.
+Using "now" while parsing gave every step of an old log a duration of zero whenever the log was read again.
+Fix: only a run in progress is dated, by its own reader, once a second; the times are kept in `data/runs/<id>.tools.json`, and any other read leaves them unknown.
+
+## A log read can end in the middle of a character
+
+Reading a growing file by byte offset and decoding each piece separately turned a split "✓" into replacement characters.
+Fix: `LogReader` decodes with a `StringDecoder`, reset together with its offset.
+
+## After an update the page can be newer than the server
+
+The page is read from `web/dist` on every request, but the server's code stays in memory until it restarts.
+Fix: the page checks for a field only the new server sends and says "restart Agent Desk" instead of failing.

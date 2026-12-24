@@ -46,6 +46,7 @@ The runs live on an always-on computer at home, not in my browser, so I can hand
 |---|---|
 | The run stops when the window closes or the laptop sleeps | Runs live on the server; close the tab whenever |
 | One task per terminal, juggled by hand | Several conversations side by side, the rest queued |
+| Ask "any update?" and wait for the run to finish | A side question is answered while the run carries on |
 | Scroll back to find what the agent needs from you | Every "What you need to do" item lifted into one list, with Mark done |
 | Desk-bound | Works from a phone over a private network |
 | Cost and context hidden until you ask | Model, context used, tokens and cost on every reply |
@@ -69,6 +70,18 @@ I write the task the way I'd tell a person, start the next one, and close the ta
 When I come back, I read the answers, open the files it made, clear the "What you need to do" list, and follow up in the same conversation when something needs another pass.
 
 ## Screenshots
+
+**Read along in full sentences.**
+While it works, the page shows what the agent is saying between its steps, and what it is doing right now and for how long.
+
+<p align="center">
+  <img src="docs/images/live-sentences.gif" alt="A running task: the agent's sentences appear one after another, then a side question is answered while it keeps working" width="100%">
+</p>
+
+**Ask without interrupting.**
+A side question is answered from the conversation so far; the run never notices.
+
+![A side question answered by Haiku under a running conversation](docs/images/side-question.jpg)
 
 **Come back to finished work.**
 The reply, the files it touched, and what each run cost.
@@ -94,12 +107,16 @@ The screenshots use made-up sample files.
 - **One message, one Claude Code run.** Each message runs `claude -p` in your chosen folder with your own Claude Code setup (skills, MCP servers, CLAUDE.md, permission rules).
 - **Conversations remember.** A conversation is one Claude session: the first message starts it and follow-ups resume it.
 - **Several at once.** Up to `DESK_MAX_PARALLEL` conversations run side by side; each conversation answers one message at a time, and later messages queue behind it.
-- **Watch it work.** The current step, the steps so far and the reply streaming in as it is written, plus a Stop button.
+- **Watch it think out loud.** The agent's own sentences appear as it works, newest last, followed by what it is doing now and how long that has taken, then the reply as it is written. Earlier sentences fold away, and there is a Stop button.
+- **See where the time went.** Open a reply's steps, during the run or after it, to see how long each one took and which took longest.
+- **Side questions.** Ask about a conversation while it works. A separate Haiku call with no tools answers from its recent messages and progress. A plain "any update?" is answered at once from the run's own record, with no model call and nothing queued.
+- **Effort per conversation.** Pick how hard the model thinks beside the model, from Low to Max. Auto uses Low for a quick status or time question or a short summary, and your default for everything else.
+- **Search.** One box searches every title, message and whole reply, archived conversations included.
 - **"What you need to do".** Runs are told to end with that section when only you can do something; the page lifts those items into a rail and a "needs you" filter, with Mark done.
 - **Close the tab whenever.** Runs live on the server, not in the browser; a pop plays and the tab title counts unread replies when they finish.
 - **Context and cost at a glance.** Model, context used, tokens, run time, turns and the API-equivalent cost of each reply and conversation.
 - **Add permission.** A refused action gets an "Allow this" button that opens the Add permission panel with the rule filled in; you can also type rules or paste an agent's JSON suggestion. Nothing is written until you click Add in a dialog on the desk computer's own screen, so an agent cannot grant itself a permission.
-- **Claude or OpenAI models.** With the [Codex CLI](https://github.com/openai/codex) installed and signed in, the model picker also lists OpenAI models, which run through `codex exec`. You can switch between messages of one conversation; the new model is handed what the other one was asked and answered.
+- **Claude or OpenAI models.** With the [Codex CLI](https://github.com/openai/codex) installed and signed in, the model picker also lists OpenAI models, which run through `codex exec`. Each conversation keeps its own model and effort. You can switch between messages of one conversation; the new model is handed what the other one was asked and answered.
 - **Fast to drive.** Enter sends, `N` starts a conversation, Shift+Up/Down switches conversations, Shift+Left/Right steps through messages, drafts are kept per conversation.
 - **Titles, links, archive.** Conversations get a short title from a quick Haiku call, every link a reply mentions sits behind one Links button, and finished conversations can be archived.
 - **Works on a phone.** The layout collapses to one pane at a time.
@@ -126,7 +143,8 @@ The ones that matter most:
 |---|---|---|
 | `DESK_WORKDIR` | your home folder | The folder every run starts in |
 | `DESK_PERMISSION_MODE` | `acceptEdits` | How runs may act without asking: `acceptEdits`, `auto` or `bypassPermissions` |
-| `DESK_MODEL` | `sonnet` | Default model for new messages (`opus`, `sonnet`, `haiku`, or an OpenAI model id); the page's picker overrides it |
+| `DESK_MODEL` | `sonnet` | Default model for new messages (`fable`, `opus`, `sonnet`, `haiku`, or an OpenAI model id); the page's picker overrides it |
+| `DESK_EFFORT` | the CLI's own | What the Effort picker's Default means |
 | `DESK_OPENAI_MODELS` | the Codex CLI's own list | OpenAI models to offer, as `id=Label, id2=Label2`; `off` hides them. They appear only when `codex` is installed |
 | `DESK_PERMISSION_CONFIRM` | `dialog` | `none` lets Add permission write without the on-screen dialog (see Permissions) |
 | `DESK_MAX_PARALLEL` | `3` | Runs at once |
@@ -164,12 +182,28 @@ The file is backed up first, and each entry is read back after the write.
 Allowing every shell command (`Bash`, `Bash(*)`) is refused.
 On a headless machine with no way to show a dialog nothing is written, unless you set `DESK_PERMISSION_CONFIRM=none` and accept that anything on that computer could then add a rule.
 
+### Model and effort
+
+What you pick in a conversation belongs to that conversation; what you pick on "New" becomes the default for new ones.
+A conversation you have not touched keeps the model of its last message.
+(Before this was per conversation, one model applied to the whole desk, so after updating, an old conversation continues on the model it last used.)
+
+Fable needs an account that includes it.
+A Fable run's helper agents use Fable too; to run them on a smaller model, set `CLAUDE_CODE_SUBAGENT_MODEL` in `desk.env` (see `desk.env.example`).
+
+### Side questions
+
+A side question starts one short `claude -p` call on Haiku with no tools, no session and none of your Claude Code settings.
+It is given that conversation's last few messages, what the agent has said so far and the names of the tools it used, never their commands, arguments or output.
+It needs Claude Code signed in and recent enough to have `--safe-mode`, even in a conversation that runs on an OpenAI model.
+
 ### OpenAI models
 
 Install the Codex CLI and sign in (`codex login`), then restart the desk: its models appear in the picker under "OpenAI (Codex)".
 A conversation keeps one session per provider, so switching back and forth resumes each side and hands it only the messages it has not seen.
 OpenAI runs are sandboxed by Codex rather than by Claude Code's permission rules: `acceptEdits` and `auto` let a run write inside the working folder with no network (`auto` also sends anything beyond that to Codex's automatic approval review), and `bypassPermissions` removes the sandbox.
 Codex reports tokens and context but no dollar cost, so those replies show no cost.
+It reports no times either, so the desk notes when it sees each step start and end and marks those times with "≈".
 
 ## Run it all the time
 
@@ -194,7 +228,7 @@ Do not expose the desk to the public internet: whoever can send it a message can
 
 ```mermaid
 flowchart LR
-    B["Browser<br/>(laptop or phone)"] -- "poll /api/state<br/>POST /api/send" --> S["server/index.mjs"]
+    B["Browser<br/>(laptop or phone)"] -- "poll /api/state, /api/requests<br/>POST /api/send" --> S["server/index.mjs"]
     S --> D["server/desk.mjs<br/>queue + parser"]
     D -- "spawn" --> C["claude -p<br/>--output-format stream-json"]
     S -. "serves" .-> W["web/dist<br/>(React page)"]
@@ -205,6 +239,8 @@ flowchart LR
 - `server/` is plain Node with no dependencies: an HTTP server, a queue, and a parser for Claude Code's stream-json events.
 - `web/` is a React and Tailwind page built with Vite; the server serves its `dist/` build.
 - State is one JSON file in `data/`, written atomically; each run's raw event stream sits next to it in `data/runs/`.
+- The page polls once a second while something runs and gets an empty answer when nothing has changed; it loads only the replies on screen, and a reply's steps only when you open them.
+- After updating, run `npm run setup` and restart the server; until then the page says it is newer than the server.
 - Writes require an `X-Desk` header, which forces a CORS preflight the server never approves, so other websites open in your browser cannot send it messages.
 - Stopping the server stops its runs; on the next start, anything that was running is marked interrupted.
 

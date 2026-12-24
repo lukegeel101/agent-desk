@@ -33,6 +33,7 @@
 .wm-md img { max-width: 100%; border-radius: 8px; }
 .wm-md input[type="checkbox"] { margin-right: 0.4em; }
 
+.wm-md.wm-earlier { color: var(--muted-foreground); }
 .wm-draft > :last-child::after { content: "\258D"; color: var(--muted-foreground); margin-left: 1px; animation: wm-blink 1s steps(2) infinite; }
 @keyframes wm-blink { 50% { opacity: 0; } }
 @media (prefers-reduced-motion: reduce) { .wm-draft > :last-child::after { animation: none; } }

@@ -1,6 +1,6 @@
 // The conversation list: filter tabs and one row per conversation.
 import { useEffect, useRef } from "react"
-import { Plus } from "lucide-react"
+import { Plus, Search } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
 import { cn } from "@/lib/utils"
@@ -12,7 +12,7 @@ import Badge9 from "./ui/badge-9"
 import Badge12 from "./ui/badge-12"
 import Tabs4 from "./ui/tabs-4"
 
-export function ThreadList({ threads, shown, filter, onFilter, current, onSelect, onNew, now, unread, onFold }: {
+export function ThreadList({ threads, shown, filter, onFilter, current, onSelect, onNew, now, unread, onFold, query, onQuery, search }: {
   threads: Thread[]
   shown: Thread[]
   filter: Filter
@@ -23,6 +23,9 @@ export function ThreadList({ threads, shown, filter, onFilter, current, onSelect
   now: number
   unread: (t: Thread) => number
   onFold?: () => void
+  query: string
+  onQuery: (q: string) => void
+  search: { matches: Map<string, string> | null; pending: boolean } | null // null while the box is empty
 }) {
   const open = threads.filter((t) => !t.archived)
   const listRef = useRef<HTMLDivElement>(null)
@@ -42,8 +45,18 @@ export function ThreadList({ threads, shown, filter, onFilter, current, onSelect
           {onFold && <span className="hidden md:flex"><FoldButton side="left" label="conversations" onClick={onFold} /></span>}
         </span>
       </div>
+      <div className="px-3 pb-2">
+        <label className="relative block">
+          <span className="sr-only">Search conversations</span>
+          <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
+          <input type="search" value={query} onChange={(e) => onQuery(e.target.value)} onKeyDown={(e) => { if (e.key === "Escape") onQuery("") }}
+            placeholder="Search every message and reply"
+            className="h-8 w-full rounded-full border bg-background pr-3 pl-8 text-base outline-none placeholder:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring/50 sm:text-[13px]" />
+        </label>
+      </div>
       <div className="px-3 pb-3">
-        <Tabs4
+        {search ? <p role="status" className="px-1 py-1 text-xs text-muted-foreground">
+          {search.pending ? "Searching..." : `${shown.length} conversation${shown.length === 1 ? "" : "s"} found, archived ones included`}</p> : <Tabs4
           label="Show"
           value={filter}
           onValueChange={(v) => onFilter(v as Filter)}
@@ -53,19 +66,19 @@ export function ThreadList({ threads, shown, filter, onFilter, current, onSelect
             { value: "needs", label: "Needs you", count: open.filter((t) => t.needs).length, alert: true, title: "Waiting on something only you can do" },
             { value: "archived", label: "Archived", title: "Archived conversations; a follow-up brings one back" },
           ]}
-        />
+        />}
       </div>
       <div ref={listRef} className="wm-scroll min-h-0 flex-1 overflow-y-auto border-t">
-        {shown.length === 0 && (
+        {shown.length === 0 && !search && (
           <p className="p-4 text-sm text-muted-foreground">{filter === "all" ? "Nothing yet. Your conversations appear here." : "Nothing here."}</p>
         )}
-        {shown.map((t) => <Row key={t.id} t={t} selected={t.id === current} onSelect={onSelect} now={now} unread={unread(t)} />)}
+        {shown.map((t) => <Row key={t.id} t={t} selected={t.id === current} onSelect={onSelect} now={now} unread={unread(t)} excerpt={search?.matches?.get(t.id)} />)}
       </div>
     </aside>
   )
 }
 
-function Row({ t, selected, onSelect, now, unread }: { t: Thread; selected: boolean; onSelect: (id: string) => void; now: number; unread: number }) {
+function Row({ t, selected, onSelect, now, unread, excerpt }: { t: Thread; selected: boolean; onSelect: (id: string) => void; now: number; unread: number; excerpt?: string }) {
   const running = t.items.some((r) => r.status === "running")
   return (
     <button
@@ -87,6 +100,7 @@ function Row({ t, selected, onSelect, now, unread }: { t: Thread; selected: bool
           {unread > 0 && !selected && <Badge12 tone="sky" className="shrink-0 font-semibold">{unread} new</Badge12>}
           <span className="shrink-0 pt-0.5 text-[11px] text-muted-foreground tabular-nums">{ago(t.when, now).replace(" ago", "")}</span>
         </span>
+        {excerpt && <span className="line-clamp-2 text-xs text-muted-foreground [overflow-wrap:anywhere]">{excerpt}</span>}
         <span className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
           <StatusBadge r={t.chip} />
           {t.needs && <Badge12 tone="amber" className="font-semibold">needs you · {t.needs.items.length}</Badge12>}

@@ -5,16 +5,17 @@ import { Clock, Square, X } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { cn } from "@/lib/utils"
 import { openPermission, stopRequest } from "@/shared/actions"
-import { ago, duration, fmtTok, local, type Detail, type Request, type Thread } from "@/shared/desk"
-import { queuedWhy, shortTool, stepText } from "./lib"
+import { ago, duration, fmtTok, local, useFullDetail, type Detail, type Request, type Thread } from "@/shared/desk"
+import { clock, doing, effortName, queuedWhy, shortTool } from "./lib"
 import { AuthorMark, Markdown, StatusBadge } from "./parts"
+import { RunDetails } from "./RunDetails"
 import Alert25 from "./ui/alert-25"
 import Button9 from "./ui/button-9"
 import Collapsible1 from "./ui/collapsible-1"
-import { LabeledProgressIndicator } from "./ui/labeled-progress-indicator"
+import { TimeBar } from "./ui/labeled-progress-indicator"
 
-export function MessageItem({ t, r, d, now, timeoutSeconds, slots, index, latest }: {
-  t: Thread; r: Request; d?: Detail; now: number; timeoutSeconds: number; slots: number; index: number; latest: boolean
+export function MessageItem({ t, r, d, now, timeoutSeconds, slots, index, latest, onExpand }: {
+  t: Thread; r: Request; d?: Detail; now: number; timeoutSeconds: number; slots: number; index: number; latest: boolean; onExpand: (open: boolean) => void
 }) {
   return (
     <article data-msg={index} className="relative scroll-mt-4">
@@ -22,7 +23,7 @@ export function MessageItem({ t, r, d, now, timeoutSeconds, slots, index, latest
         <div className="mb-1 text-xs text-muted-foreground">You · {local(r.at)}</div>
         <div className="w-fit max-w-full rounded-2xl rounded-tl-sm bg-muted px-3.5 py-2.5 text-[14px] leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]">{r.text}</div>
       </Rail>
-      <Reply t={t} r={r} d={d} now={now} timeoutSeconds={timeoutSeconds} slots={slots} latest={latest} />
+      <Reply t={t} r={r} d={d} now={now} timeoutSeconds={timeoutSeconds} slots={slots} latest={latest} onExpand={onExpand} />
     </article>
   )
 }
@@ -40,6 +41,7 @@ function Rail({ mark, children, line = true }: { mark: ReactNode; children: Reac
 function metaBits(r: Request): string[] {
   const bits: string[] = []
   if (r.modelLabel || r.model) bits.push(r.modelLabel || r.model)
+  if (r.effort) bits.push(`${effortName(r.effort).toLowerCase()} effort`)
   if (r.durationMs) bits.push(duration(r.durationMs))
   if (r.turns) bits.push(`${r.turns} turns`)
   if (r.tokens) bits.push(`${fmtTok(r.tokens)} tokens`)
@@ -62,8 +64,8 @@ function StopButton({ r }: { r: Request }) {
   )
 }
 
-function Reply({ t, r, d, now, timeoutSeconds, slots, latest }: {
-  t: Thread; r: Request; d?: Detail; now: number; timeoutSeconds: number; slots: number; latest: boolean
+function Reply({ t, r, d, now, timeoutSeconds, slots, latest, onExpand }: {
+  t: Thread; r: Request; d?: Detail; now: number; timeoutSeconds: number; slots: number; latest: boolean; onExpand: (open: boolean) => void
 }) {
   const result = d?.result || r.result || ""
   // The list row carries only the first 600 characters; until the full reply arrives, say so.
@@ -72,7 +74,7 @@ function Reply({ t, r, d, now, timeoutSeconds, slots, latest }: {
   const clamp = !latest && r.status === "done" && result.length > 1800 && !full
   let body: ReactNode = null
   if (r.status === "queued") body = <p className="flex items-center gap-2 text-sm text-muted-foreground"><Clock className="size-4" />{queuedWhy(t, r, slots)}</p>
-  else if (r.status === "running") body = <Live r={r} d={d} now={now} timeoutSeconds={timeoutSeconds} />
+  else if (r.status === "running") body = <Live r={r} d={d} now={now} timeoutSeconds={timeoutSeconds} onExpand={onExpand} />
   else if (r.status === "cancelled") body = <p className="text-sm text-muted-foreground">Cancelled before it started.</p>
   else if (result) body = r.status === "done"
     ? (
@@ -89,7 +91,6 @@ function Reply({ t, r, d, now, timeoutSeconds, slots, latest }: {
     )
     : <pre className="max-h-96 overflow-auto rounded-lg bg-muted p-3 font-mono text-xs whitespace-pre-wrap [overflow-wrap:anywhere]">{result}</pre>
 
-  const steps = d?.steps || []
   const refused = d?.refused || r.refused || []
   return (
     <Rail mark={<AuthorMark reply />} line={false}>
@@ -125,52 +126,56 @@ function Reply({ t, r, d, now, timeoutSeconds, slots, latest }: {
         {d?.stderr && r.status === "failed" && (
           <Collapsible1 className="mt-3" title="Error output" contentClassName="max-h-72 overflow-auto font-mono text-xs whitespace-pre-wrap text-red-700 dark:text-red-300">{d.stderr}</Collapsible1>
         )}
-        {steps.length > 0 && r.status !== "running" && (
-          <Collapsible1 className="mt-3" title={`${d?.stepCount ?? steps.length} step${(d?.stepCount ?? steps.length) === 1 ? "" : "s"} taken`} contentClassName="max-h-72 overflow-auto">
-            <Steps d={d!} />
-          </Collapsible1>
-        )}
+        {r.startedAt && r.status !== "running" && <div className="mt-3"><RunDetails r={r} count={r.stepCount} /></div>}
       </div>
     </Rail>
   )
 }
 
-function Steps({ d }: { d: Detail }) {
-  const steps = d.steps || []
-  const hidden = (d.stepCount || 0) - steps.length
-  return (
-    <ol className="list-decimal space-y-0.5 pl-5 text-xs">
-      {hidden > 0 && <li className="list-none text-muted-foreground italic">...{hidden} earlier steps not shown</li>}
-      {steps.map((s, i) => s.tool
-        ? <li key={i} className="[overflow-wrap:anywhere]"><span className="font-mono text-sky-700 dark:text-sky-300">{shortTool(s.tool)}</span> {s.detail}</li>
-        : <li key={i} className="text-muted-foreground italic [overflow-wrap:anywhere]">{s.say}</li>)}
-    </ol>
-  )
-}
+const RECENT_UPDATES = 4
 
-// A running reply: the step it is on, how much of the time limit it has used, and the text being written.
-function Live({ r, d, now, timeoutSeconds }: { r: Request; d?: Detail; now: number; timeoutSeconds: number }) {
-  const steps = d?.steps || []
-  const last = steps.length ? steps[steps.length - 1] : r.lastStep
+// A running reply: the agent's own sentences as it works, then what it is doing right now and how long that has taken.
+function Live({ r, d, now, timeoutSeconds, onExpand }: { r: Request; d?: Detail; now: number; timeoutSeconds: number; onExpand: (open: boolean) => void }) {
+  const [all, setAll] = useState(false)
+  const full = useFullDetail(r.id, all, true)
   const startMs = r.startedAt ? Date.parse(r.startedAt) : now
   const used = Math.max(0, (now - startMs) / 1000)
   const left = Math.round((timeoutSeconds - used) / 60)
-  const draft = d?.draft || ""
+  // The sentences, their count and the draft must come from one answer, or a sentence could show twice.
+  const from = (all && full) || d
+  const draft = from?.draft || ""
+  const count = from?.updateCount || 0
+  const shown = (from?.updates || []).slice(all ? 0 : -RECENT_UPDATES)
+  const first = count - shown.length // place in the whole run, so a sentence keeps its key as new ones arrive
+  const [current, ...others] = d?.activity || []
+  const begun = count > 0 || !!draft || !!d?.stepCount
   return (
     <div className="flex flex-col gap-3">
-      <div className="rounded-xl bg-muted/60 px-3 py-2.5">
-        <LabeledProgressIndicator label={stepText(last)} progress={used / timeoutSeconds} warn={left <= 10} />
-        <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-          <Button9 label="Working" className="font-medium text-sky-700 dark:text-sky-300" />
+      {(all || first > 0) && (
+        <button type="button" aria-expanded={all} onClick={() => { onExpand(!all); setAll(!all) }} className="w-fit text-xs font-medium text-muted-foreground hover:text-foreground">
+          {all ? "Show only the latest updates" : `Show ${first} earlier update${first === 1 ? "" : "s"}`}
+        </button>
+      )}
+      {all && full && first > 0 && <p className="text-xs text-muted-foreground italic">{first} older update{first === 1 ? " is" : "s are"} under "Steps so far".</p>}
+      {shown.map((text, i) => (
+        <Markdown key={first + i} text={text} className={cn(
+          "animate-in fade-in duration-500 motion-reduce:animate-none", (draft || i < shown.length - 1) && "wm-earlier")} />
+      ))}
+      {draft && <div aria-live="off"><Markdown text={draft} draft /></div>}
+      <div className="flex flex-col gap-2 rounded-xl bg-muted/60 px-3 py-2.5 text-xs text-muted-foreground">
+        <p className="flex min-w-0 items-baseline gap-x-2">
+          <Button9 label="Working" className="shrink-0 font-medium text-sky-700 dark:text-sky-300" />
+          <span className="line-clamp-2 min-w-0 [overflow-wrap:anywhere]" title={current && doing(current)}>{current ? doing(current) : begun ? "Thinking about the next step" : "Getting started"}</span>
+          {current?.startedAt && <span className="shrink-0 tabular-nums">{current.approx && "≈ "}{clock(now - Date.parse(current.startedAt))}</span>}
+          {others.length > 0 && <span className="shrink-0" title={others.map(doing).join("\n")}>+{others.length} more</span>}
+        </p>
+        <TimeBar progress={used / timeoutSeconds} warn={left <= 10} />
+        <p className="flex flex-wrap gap-x-3">
           <span>{r.startedAt ? `${ago(r.startedAt, now).replace(" ago", "").replace("just now", "under a minute")} so far` : "starting"}</span>
           <span className={cn(left <= 10 && "font-medium text-amber-700 dark:text-amber-400")}>{left > 0 ? `${left} min left before it is stopped` : "at its time limit"}</span>
-          {d?.stepCount ? <span>{d.stepCount} steps</span> : null}
-        </div>
+        </p>
       </div>
-      {draft && <div aria-live="off"><Markdown text={draft} draft /></div>}
-      {steps.length > 0 && (
-        <Collapsible1 title={`Steps so far (${d?.stepCount ?? steps.length})`} contentClassName="max-h-60 overflow-auto"><Steps d={d!} /></Collapsible1>
-      )}
+      {!!d?.stepCount && <RunDetails r={r} count={d.stepCount} />}
     </div>
   )
 }

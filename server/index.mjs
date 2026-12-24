@@ -6,7 +6,7 @@
 import { createServer } from "node:http"
 import { existsSync, readFileSync, statSync } from "node:fs"
 import { extname, join, normalize } from "node:path"
-import { timingSafeEqual } from "node:crypto"
+import { createHash, timingSafeEqual } from "node:crypto"
 
 import { loadConfig } from "./config.mjs"
 import { Desk } from "./desk.mjs"
@@ -18,6 +18,7 @@ const TYPES = {
   ".png": "image/png", ".ico": "image/x-icon", ".woff2": "font/woff2", ".json": "application/json", ".webmanifest": "application/manifest+json",
 }
 const COOKIE = "desk_token"
+const MAX_IDS = 40 // messages in one /api/requests call
 
 function send(res, status, body, headers = {}) {
   const data = typeof body === "string" || Buffer.isBuffer(body) ? body : JSON.stringify(body)
@@ -85,7 +86,9 @@ export function createDesk(config = loadConfig(), { confirm } = {}) {
     "/api/send": (b) => desk.send(b),
     "/api/stop": (b) => desk.stop(String(b.id || "")),
     "/api/title": (b) => desk.setTitle(String(b.thread || ""), b.title),
-    "/api/model": (b) => desk.setModel(String(b.model || "")),
+    "/api/model": (b) => desk.setModel(b.model, String(b.thread || "")),
+    "/api/effort": (b) => desk.setEffort(b.effort, String(b.thread || "")),
+    "/api/side-question": (b) => desk.side.ask(b),
     "/api/needs-done": (b) => desk.needsDone(String(b.id || "")),
     "/api/archive": (b) => desk.archive(String(b.thread || ""), b.archived !== false),
     // Waits for the click in the on-screen dialog (up to 2 minutes) before it answers.
@@ -103,7 +106,17 @@ export function createDesk(config = loadConfig(), { confirm } = {}) {
       return res.end()
     }
     try {
-      if (req.method === "GET" && url.pathname === "/api/state") return send(res, 200, { ...desk.snapshot(), permission })
+      if (req.method === "GET" && url.pathname === "/api/state") {
+        // The page names the version it has and gets an empty 204 while nothing has changed.
+        const { generatedAt, ...body } = { ...desk.snapshot(), permission }
+        const version = createHash("sha1").update(JSON.stringify(body)).digest("base64url")
+        return url.searchParams.get("v") === version ? send(res, 204, "") : send(res, 200, { generatedAt, version, ...body })
+      }
+      if (req.method === "GET" && url.pathname === "/api/requests") {
+        const ids = (url.searchParams.get("ids") || "").split(",").filter(Boolean).slice(0, MAX_IDS)
+        return send(res, 200, { requests: ids.map((id) => desk.detail(id, false)).filter(Boolean) })
+      }
+      if (req.method === "GET" && url.pathname === "/api/search") return send(res, 200, { matches: store.search(url.searchParams.get("q")) })
       const detail = /^\/api\/request\/([a-f0-9]{6,32})$/.exec(url.pathname)
       if (req.method === "GET" && detail) {
         const d = desk.detail(detail[1])
